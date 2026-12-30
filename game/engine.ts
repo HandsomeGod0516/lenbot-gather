@@ -154,6 +154,14 @@ export async function createGather(opts: EngineOpts): Promise<GatherHandle> {
     scene.applyRevive(r.sid, r.hp)
   })
 
+  const onResume = () => {
+    if (document.visibilityState === 'visible' && socket && socket.disconnected) {
+      socket.connect()
+    }
+  }
+  document.addEventListener('visibilitychange', onResume)
+  window.addEventListener('online', onResume)
+
   return {
     game,
     scene,
@@ -170,6 +178,8 @@ export async function createGather(opts: EngineOpts): Promise<GatherHandle> {
       others: [...others.values()].map(o => ({ userId: o.userId, x: o.x, y: o.y })),
     }),
     destroy: () => {
+      document.removeEventListener('visibilitychange', onResume)
+      window.removeEventListener('online', onResume)
       socket?.disconnect()
       game.destroy(true)
     },

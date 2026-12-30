@@ -28,6 +28,7 @@ const HP_BAR_Y = -37                 // 血條相對 container 的 y（頭頂上
 interface ItemSprite {
   item: RoomItem
   img: Phaser.GameObjects.Image
+  badge: Phaser.GameObjects.Text | null
 }
 
 export interface SceneOpts {
@@ -69,6 +70,8 @@ export class GatherScene extends Phaser.Scene {
   private ghost: Phaser.GameObjects.Image | null = null
   private selected: ItemSprite | null = null
   private nextTempId = -1
+  private nearbyKey = ''
+  private nearbyItem: RoomItem | null = null
 
   constructor(opts: SceneOpts) {
     super({ key: 'gather' })
@@ -111,6 +114,12 @@ export class GatherScene extends Phaser.Scene {
       this.opts.onAttack()
     })
 
+    // E 與附近設定了互動網址的家具／位置互動（例如遊戲機）
+    kb.on('keydown-E', () => {
+      if (this.typing || this.editMode || Date.now() < this.stunnedUntil) return
+      if (this.nearbyItem) this.events.emit('trigger-interact', { ...this.nearbyItem })
+    })
+
     // 攝影機：跟著自己、限制在地圖範圍內、可縮放
     const cam = this.cameras.main
     cam.setBounds(0, 0, this.room.width * this.T, this.room.height * this.T)
@@ -135,6 +144,7 @@ export class GatherScene extends Phaser.Scene {
         this.clamp(Math.round(dragX / this.T), 0, this.room.width - fur.tile_w) * this.T,
         this.clamp(Math.round(dragY / this.T), 0, this.room.height - fur.tile_h) * this.T,
       )
+      this.positionBadge(rec)
     })
     this.input.on('dragend', (_p: Phaser.Input.Pointer, obj: Phaser.GameObjects.GameObject) => {
       if (!this.editMode) return
@@ -146,11 +156,13 @@ export class GatherScene extends Phaser.Scene {
         rec.item.x = nx
         rec.item.y = ny
         this.setItemDepth(rec)
+        this.positionBadge(rec)
         this.rebuildBlocked()
         this.markDirty()
       }
     })
 
+    this.checkNearbyInteraction()
     this.opts.onReady(this)
   }
 
@@ -205,25 +217,55 @@ export class GatherScene extends Phaser.Scene {
     rec.img.setDepth(-5000 + (rec.item.y + (fur?.tile_h ?? 1)))
   }
 
+  private positionBadge(rec: ItemSprite) {
+    if (!rec.badge) return
+    const fur = this.furnitureById.get(rec.item.furniture_id)
+    const w = (fur?.tile_w ?? 1) * this.T
+    rec.badge.setPosition(rec.img.x + w / 2, rec.img.y - 4)
+  }
+
+  private syncItemBadge(rec: ItemSprite) {
+    rec.badge?.destroy()
+    rec.badge = null
+    const url = (rec.item.interact_url || '').trim()
+    if (!url) return
+    const fur = this.furnitureById.get(rec.item.furniture_id)
+    const label = (rec.item.interact_label || '').trim() || fur?.name || '互動'
+    const icon = url.startsWith('/boardgame') ? '🎮' : '🔗'
+    rec.badge = this.add.text(0, 0, `${icon} ${label}`, {
+      fontSize: '10px',
+      fontFamily: 'Inter, "Noto Sans TC", sans-serif',
+      color: '#ffcf5c',
+      backgroundColor: 'rgba(10, 14, 24, 0.82)',
+      padding: { left: 5, right: 5, top: 2, bottom: 2 },
+    }).setOrigin(0.5, 1).setDepth(50000)
+    this.positionBadge(rec)
+  }
+
   private createItemSprite(item: RoomItem): ItemSprite | null {
     const fur = this.furnitureById.get(item.furniture_id)
     if (!fur || !this.textures.exists(this.furKey(fur))) return null
     const img = this.add.image(item.x * this.T, item.y * this.T, this.furKey(fur))
       .setOrigin(0)
       .setDisplaySize(fur.tile_w * this.T, fur.tile_h * this.T)
-    const rec: ItemSprite = { item: { ...item }, img }
+    const rec: ItemSprite = { item: { ...item }, img, badge: null }
     this.setItemDepth(rec)
+    this.syncItemBadge(rec)
     if (this.editMode) this.makeItemInteractive(rec)
     this.itemSprites.push(rec)
     return rec
   }
 
   private redrawItems() {
-    for (const r of this.itemSprites) r.img.destroy()
+    for (const r of this.itemSprites) {
+      r.img.destroy()
+      r.badge?.destroy()
+    }
     this.itemSprites = []
     this.selected = null
     for (const item of this.room.items) this.createItemSprite(item)
     this.rebuildBlocked()
+    this.checkNearbyInteraction()
   }
 
   /**
@@ -379,6 +421,7 @@ export class GatherScene extends Phaser.Scene {
     if (sid === this.mySid) {
       this.stunnedUntil = Date.now() + ms
       this.meMoving = false
+      this.checkNearbyInteraction()
     }
     const skull = this.add.text(ps.container.x, ps.container.y - 50, '💀', { fontSize: '18px' })
       .setOrigin(0.5).setDepth(99999)
@@ -481,6 +524,7 @@ export class GatherScene extends Phaser.Scene {
     this.meMoving = true
     this.stepBob(me)
     this.sendMove(tx, ty, dir)
+    this.checkNearbyInteraction()
     this.tweens.add({
       targets: me.container,
       x: tx * this.T + this.T / 2,
@@ -489,6 +533,37 @@ export class GatherScene extends Phaser.Scene {
       onUpdate: () => me.container.setDepth(me.container.y),
       onComplete: () => { this.meMoving = false },
     })
+  }
+
+  /** 偵測自己是否緊鄰（或踩在）設定了互動網址的家具，通知 Vue 顯示「按 E 開啟」 */
+  private checkNearbyInteraction() {
+    const pos = this.mePlayer?.wire
+    let best: RoomItem | null = null
+    let bestDist = Infinity
+    if (pos && !this.editMode) {
+      for (const { item } of this.itemSprites) {
+        if (!(item.interact_url || '').trim()) continue
+        const fur = this.furnitureById.get(item.furniture_id)
+        const x1 = item.x, y1 = item.y
+        const x2 = item.x + (fur?.tile_w ?? 1) - 1
+        const y2 = item.y + (fur?.tile_h ?? 1) - 1
+        const dx = pos.x < x1 ? x1 - pos.x : pos.x > x2 ? pos.x - x2 : 0
+        const dy = pos.y < y1 ? y1 - pos.y : pos.y > y2 ? pos.y - y2 : 0
+        const chebyshev = Math.max(dx, dy)
+        if (chebyshev <= 1) {
+          const score = dx + dy
+          if (score < bestDist) {
+            bestDist = score
+            best = item
+          }
+        }
+      }
+    }
+    const key = best ? `${best.id}:${best.x},${best.y}:${best.interact_url}:${best.interact_label}` : ''
+    if (key === this.nearbyKey) return
+    this.nearbyKey = key
+    this.nearbyItem = best ? { ...best } : null
+    this.events.emit('nearby-interact', this.nearbyItem)
   }
 
   private sendMove(x: number, y: number, dir: Dir) {
@@ -587,6 +662,7 @@ export class GatherScene extends Phaser.Scene {
       if (on) this.makeItemInteractive(rec)
       else { rec.img.disableInteractive(); rec.img.clearTint() }
     }
+    this.checkNearbyInteraction()
     this.emitEditor()
   }
 
@@ -678,8 +754,22 @@ export class GatherScene extends Phaser.Scene {
     if (!this.selected) return
     this.itemSprites = this.itemSprites.filter(r => r !== this.selected)
     this.selected.img.destroy()
+    this.selected.badge?.destroy()
     this.selected = null
     this.rebuildBlocked()
+    this.markDirty()
+  }
+
+  updateSelectedInteraction(patch: {
+    interact_label: string | null
+    interact_url: string | null
+    interact_mode: 'modal' | 'tab'
+  }) {
+    if (!this.selected) return
+    this.selected.item.interact_label = patch.interact_label
+    this.selected.item.interact_url = patch.interact_url
+    this.selected.item.interact_mode = patch.interact_mode
+    this.syncItemBadge(this.selected)
     this.markDirty()
   }
 
@@ -700,6 +790,7 @@ export class GatherScene extends Phaser.Scene {
   private emitEditor() {
     this.events.emit('editor', {
       hasSelection: !!this.selected,
+      selectedItem: this.selected ? { ...this.selected.item } : null,
       dirty: this.dirty,
       placing: this.placingId,
     })

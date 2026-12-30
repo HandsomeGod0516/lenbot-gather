@@ -1,5 +1,7 @@
 export type Dir = 'down' | 'left' | 'right' | 'up'
 
+export type InteractMode = 'modal' | 'tab'
+
 export interface Furniture {
   id: number
   name: string
@@ -15,6 +17,9 @@ export interface RoomItem {
   furniture_id: number
   x: number
   y: number
+  interact_label?: string | null
+  interact_url?: string | null
+  interact_mode?: InteractMode | null
 }
 
 export interface RoomData {

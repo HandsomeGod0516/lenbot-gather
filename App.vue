@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { ChatEntry, Furniture, Me, PlayerWire, RoomData } from './game/types'
+import type { ChatEntry, Furniture, InteractMode, Me, PlayerWire, RoomData, RoomItem } from './game/types'
 import type { GatherHandle } from './game/engine'
 import type { GatherScene } from './game/scene'
+
+/** 語音功能開關（目前停用以節省 GCP RAM 與流量；未來要開 LiveKit 再改 true） */
+const VOICE_ENABLED = false
 
 /**
  * 注意：Phaser / socket.io-client / engine 一律在 onMounted 內動態 import。
@@ -40,12 +43,25 @@ const isAdmin = computed(() => me.value?.role === 'admin')
 const editMode = ref(false)
 const placing = ref<number | null>(null)
 const hasSelection = ref(false)
+const selectedItem = ref<RoomItem | null>(null)
+const selInteract = ref<{ label: string; url: string; mode: InteractMode }>({ label: '', url: '', mode: 'modal' })
 const dirty = ref(false)
 const savingLayout = ref(false)
 const editorMsg = ref('')
 const newFur = ref({ name: '', tile_w: 1, tile_h: 1, is_solid: true, file: null as File | null })
 const furFileInput = ref<HTMLInputElement | null>(null)
 const uploadingFur = ref(false)
+
+// 物件互動（走到遊戲機／傳送點按 E 或點擊開啟）
+const nearbyItem = ref<RoomItem | null>(null)
+const activeModal = ref<{ label: string; url: string; rawUrl: string } | null>(null)
+
+const INTERACT_PRESETS: Array<{ label: string; url: string; mode: InteractMode; chip: string }> = [
+  { chip: '🎮 派對桌遊館', label: '派對桌遊館', url: '/boardgame?embed=1', mode: 'modal' },
+  { chip: '💪 健身紀錄', label: '健身紀錄', url: '/projects/fitness', mode: 'modal' },
+  { chip: '🚲 騎車紀錄', label: '騎車紀錄', url: '/projects/cycling', mode: 'modal' },
+  { chip: '✨ 願望清單', label: '願望清單', url: '/projects/wishlist', mode: 'modal' },
+]
 
 // 語音（LiveKit）— 進房自動加入（像 Meet），拒絕麥克風也能聽
 type Voice = InstanceType<typeof import('./game/voice').GatherVoice>
@@ -106,11 +122,54 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
   leaveVoice()
   handle?.destroy()
   handle = null
   if (avatarPreview.value) URL.revokeObjectURL(avatarPreview.value)
 })
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && activeModal.value) closeInteractModal()
+}
+
+function interactTitle(item: RoomItem): string {
+  const custom = (item.interact_label || '').trim()
+  if (custom) return custom
+  const fur = room.value?.furniture.find(f => f.id === item.furniture_id)
+  return fur?.name || '互動頁面'
+}
+
+function resolveInteractUrl(item: RoomItem): string | null {
+  const raw = (item.interact_url || '').trim()
+  if (!raw) return null
+  if (!((raw.startsWith('/') && !raw.startsWith('//')) || /^https?:\/\//i.test(raw))) return null
+  // 站內派對桌遊館自動補上 embed=1 與玩家名稱，走到遊戲機直接帶入名字開玩
+  if (raw.startsWith('/boardgame')) {
+    const u = new URL(raw, window.location.origin)
+    if (item.interact_mode !== 'tab' && !u.searchParams.has('embed')) u.searchParams.set('embed', '1')
+    const displayName = (me.value?.display_name || me.value?.username || '').trim().slice(0, 12)
+    if (displayName && !u.searchParams.has('name')) u.searchParams.set('name', displayName)
+    return u.pathname + u.search + u.hash
+  }
+  return raw
+}
+
+function openInteraction(item: RoomItem) {
+  const url = resolveInteractUrl(item)
+  if (!url) return
+  if (item.interact_mode === 'tab') {
+    window.open(url, '_blank', 'noopener,noreferrer')
+    return
+  }
+  activeModal.value = { label: interactTitle(item), url, rawUrl: item.interact_url || url }
+  scene.value?.setTyping(true)
+}
+
+function closeInteractModal() {
+  activeModal.value = null
+  scene.value?.setTyping(false)
+}
 
 // ---------- 語音 ----------
 
@@ -206,16 +265,28 @@ async function enterRoom() {
     onConnectionChange: (ok) => { connected.value = ok },
   })
   scene.value = handle.scene
-  handle.scene.events.on('editor', (s: { hasSelection: boolean; dirty: boolean; placing: number | null }) => {
+  handle.scene.events.on('editor', (s: { hasSelection: boolean; selectedItem?: RoomItem | null; dirty: boolean; placing: number | null }) => {
     hasSelection.value = s.hasSelection
+    selectedItem.value = s.selectedItem ?? null
+    if (s.selectedItem) {
+      selInteract.value = {
+        label: s.selectedItem.interact_label || '',
+        url: s.selectedItem.interact_url || '',
+        mode: s.selectedItem.interact_mode === 'tab' ? 'tab' : 'modal',
+      }
+    }
     dirty.value = s.dirty
     placing.value = s.placing
   })
+  handle.scene.events.on('nearby-interact', (item: RoomItem | null) => { nearbyItem.value = item })
+  handle.scene.events.on('trigger-interact', (item: RoomItem) => {
+    if (!activeModal.value && !editMode.value) openInteraction(item)
+  })
   handle.scene.events.on('editor-error', (msg: string) => { editorMsg.value = msg })
   handle.scene.events.on('chat-focus', () => chatInputEl.value?.focus())
+  window.addEventListener('keydown', onGlobalKeydown)
   inRoom.value = true
-  // 像 Meet：一進房就詢問麥克風並加入語音（拒絕也能聽）
-  joinVoice()
+  if (VOICE_ENABLED) joinVoice()
 }
 
 /** keepItems：編輯中重抓家具庫時，保住畫布上未儲存的擺放 */
@@ -313,12 +384,39 @@ function deleteSelected() {
   scene.value?.deleteSelectedItem()
 }
 
+function applySelectedInteraction() {
+  const url = selInteract.value.url.trim()
+  const label = selInteract.value.label.trim()
+  scene.value?.updateSelectedInteraction({
+    interact_label: url ? (label || null) : null,
+    interact_url: url || null,
+    interact_mode: selInteract.value.mode === 'tab' ? 'tab' : 'modal',
+  })
+}
+
+function applyPreset(p: { label: string; url: string; mode: InteractMode }) {
+  selInteract.value = { label: p.label, url: p.url, mode: p.mode }
+  applySelectedInteraction()
+}
+
+function clearSelectedInteraction() {
+  selInteract.value = { label: '', url: '', mode: 'modal' }
+  applySelectedInteraction()
+}
+
 async function saveLayout() {
   if (!scene.value) return
   savingLayout.value = true
   editorMsg.value = ''
   try {
-    const items = scene.value.getItems().map(({ furniture_id, x, y }) => ({ furniture_id, x, y }))
+    const items = scene.value.getItems().map(({ furniture_id, x, y, interact_label, interact_url, interact_mode }) => ({
+      furniture_id,
+      x,
+      y,
+      interact_label: interact_label || null,
+      interact_url: interact_url || null,
+      interact_mode: interact_mode === 'tab' ? 'tab' : 'modal',
+    }))
     await api('/api/gather/room-items', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -399,17 +497,19 @@ async function removeFurniture(f: Furniture) {
             <span class="hud-names">{{ players.map(p => p.name).join('、') }}</span>
           </div>
 
-          <!-- HUD：右上 — 語音與編輯控制 -->
+          <!-- HUD：右上 — 編輯與頭像控制（語音依 VOICE_ENABLED 切換） -->
           <div v-if="inRoom" class="hud hud-tr">
-            <button v-if="voiceState === 'off'" class="btn" @click="joinVoice">🎤 加入語音</button>
-            <span v-else-if="voiceState === 'connecting'" class="hud-chip">語音連線中…</span>
-            <template v-else>
-              <span class="voice-count" :title="`${voiceUserIds.length} 人在語音中`">🔊 {{ voiceUserIds.length }}</span>
-              <span v-if="!micOk" class="hud-chip" title="瀏覽器未允許麥克風，你聽得到別人，別人聽不到你">僅收聽</span>
-              <button v-else class="btn" :class="{ danger: voiceMuted }" @click="toggleMute">
-                {{ voiceMuted ? '取消靜音' : '靜音' }}
-              </button>
-              <button class="btn" @click="leaveVoice">離開語音</button>
+            <template v-if="VOICE_ENABLED">
+              <button v-if="voiceState === 'off'" class="btn" @click="joinVoice">🎤 加入語音</button>
+              <span v-else-if="voiceState === 'connecting'" class="hud-chip">語音連線中…</span>
+              <template v-else>
+                <span class="voice-count" :title="`${voiceUserIds.length} 人在語音中`">🔊 {{ voiceUserIds.length }}</span>
+                <span v-if="!micOk" class="hud-chip" title="瀏覽器未允許麥克風，你聽得到別人，別人聽不到你">僅收聽</span>
+                <button v-else class="btn" :class="{ danger: voiceMuted }" @click="toggleMute">
+                  {{ voiceMuted ? '取消靜音' : '靜音' }}
+                </button>
+                <button class="btn" @click="leaveVoice">離開語音</button>
+              </template>
             </template>
             <button class="btn" title="更換你的人物照片" @click="openChangeAvatar">換頭像</button>
             <button v-if="isAdmin" class="btn" :class="{ active: editMode }" @click="toggleEdit">
@@ -440,12 +540,23 @@ async function removeFurniture(f: Furniture) {
             </p>
           </div>
 
+          <!-- 靠近互動家具時的提示按鈕 -->
+          <button
+            v-if="nearbyItem && !editMode && !activeModal"
+            type="button"
+            class="interact-prompt"
+            @click="openInteraction(nearbyItem)"
+          >
+            <span class="keycap">E</span>
+            <span>開啟「{{ interactTitle(nearbyItem) }}」</span>
+          </button>
+
           <!-- 底部聊天列（畫布內）；.stop 防止 Enter 冒泡回 Phaser 又把焦點抓回來 -->
           <div v-if="inRoom" class="chat-dock">
             <input
               ref="chatInputEl"
               v-model="chatInput"
-              placeholder="說點什麼…（Enter 輸入 / Z 揮擊）"
+              placeholder="說點什麼…（Enter 輸入 / E 互動 / Z 揮擊）"
               maxlength="200"
               @focus="chatFocus(true)"
               @blur="chatFocus(false)"
@@ -478,9 +589,56 @@ async function removeFurniture(f: Furniture) {
             </button>
           </div>
 
+          <div v-if="selectedItem" class="interact-box">
+            <h3>選取家具互動設定（選填）</h3>
+            <p class="hint">走到這個家具旁按 E（或點擊提示）可開啟指定遊戲或頁面。</p>
+            <div class="preset-row">
+              <button
+                v-for="p in INTERACT_PRESETS"
+                :key="p.url"
+                type="button"
+                class="preset-chip"
+                @click="applyPreset(p)"
+              >
+                {{ p.chip }}
+              </button>
+              <button v-if="selInteract.url" type="button" class="preset-chip clear" @click="clearSelectedInteraction">
+                清除
+              </button>
+            </div>
+            <input
+              v-model="selInteract.label"
+              type="text"
+              placeholder="顯示標題（如：狼人殺機台）"
+              maxlength="80"
+              @focus="chatFocus(true)"
+              @blur="chatFocus(false)"
+              @input="applySelectedInteraction"
+            >
+            <input
+              v-model="selInteract.url"
+              type="text"
+              placeholder="網址（如 /boardgame?embed=1）"
+              maxlength="500"
+              @focus="chatFocus(true)"
+              @blur="chatFocus(false)"
+              @input="applySelectedInteraction"
+            >
+            <div class="row">
+              <label><input v-model="selInteract.mode" type="radio" value="modal" @change="applySelectedInteraction"> 內嵌彈窗</label>
+              <label><input v-model="selInteract.mode" type="radio" value="tab" @change="applySelectedInteraction"> 開新分頁</label>
+            </div>
+          </div>
+
           <h3>新增家具</h3>
           <div class="fur-form">
-            <input v-model="newFur.name" placeholder="名稱（如：會議桌）" maxlength="50">
+            <input
+              v-model="newFur.name"
+              placeholder="名稱（如：遊戲機、會議桌）"
+              maxlength="50"
+              @focus="chatFocus(true)"
+              @blur="chatFocus(false)"
+            >
             <div class="row">
               <label>寬 <input v-model.number="newFur.tile_w" type="number" min="1" max="8"> 格</label>
               <label>高 <input v-model.number="newFur.tile_h" type="number" min="1" max="8"> 格</label>
@@ -494,6 +652,19 @@ async function removeFurniture(f: Furniture) {
           </div>
           <p v-if="editorMsg" class="hint">{{ editorMsg }}</p>
           </aside>
+        </div>
+      </div>
+
+      <div v-if="activeModal" class="modal-mask interact-mask" @click.self="closeInteractModal">
+        <div class="interact-modal">
+          <div class="interact-modal-bar">
+            <strong>{{ activeModal.label }}</strong>
+            <div class="interact-modal-actions">
+              <a :href="activeModal.url" target="_blank" rel="noopener noreferrer" class="btn">新分頁開啟</a>
+              <button type="button" class="btn danger" @click="closeInteractModal">關閉 (ESC)</button>
+            </div>
+          </div>
+          <iframe :src="activeModal.url" class="interact-frame" :title="activeModal.label" />
         </div>
       </div>
 
@@ -695,6 +866,77 @@ async function removeFurniture(f: Furniture) {
 .fur-form input[type="file"] { font-size: 11px; color: var(--tx-3); }
 
 .hint { font-size: 11px; color: var(--tx-3); margin: 0; }
+
+.interact-prompt {
+  position: absolute; z-index: 6;
+  left: 50%; bottom: 58px; transform: translateX(-50%);
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 14px;
+  background: rgba(15, 22, 40, .92);
+  border: 1px solid #ffcf5c;
+  border-radius: 999px;
+  color: #ffcf5c;
+  font-size: 13px; font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
+  transition: transform .15s, background .15s;
+}
+.interact-prompt:hover { transform: translateX(-50%) translateY(-2px); background: rgba(23, 32, 58, .96); }
+.keycap {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 22px; height: 22px; padding: 0 5px;
+  border-radius: 5px;
+  background: #ffcf5c; color: #1b1a12;
+  font-size: 11px; font-weight: 800;
+}
+
+.interact-box {
+  border: 1px solid rgba(255, 207, 92, .35);
+  background: rgba(255, 207, 92, .05);
+  border-radius: var(--r-sm);
+  padding: 10px;
+  display: flex; flex-direction: column; gap: 7px;
+}
+.interact-box input[type="text"] {
+  background: var(--bg-input);
+  border: 1px solid var(--line-2); border-radius: var(--r-sm);
+  padding: 6px 9px; color: var(--tx-1); outline: none; width: 100%; font-size: 12px;
+}
+.interact-box .row { display: flex; gap: 12px; font-size: 12px; color: var(--tx-2); }
+.interact-box .row label { display: flex; gap: 4px; align-items: center; cursor: pointer; }
+.preset-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.preset-chip {
+  font-size: 11px; padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-3);
+  background: rgba(255, 255, 255, .04);
+  color: var(--tx-2); cursor: pointer;
+}
+.preset-chip:hover { color: var(--tx-1); border-color: #ffcf5c; }
+.preset-chip.clear { color: var(--danger); border-color: rgba(255, 91, 91, .4); }
+
+.interact-mask { padding: 16px; }
+.interact-modal {
+  width: min(94vw, 1080px);
+  height: min(88dvh, 820px);
+  background: #0f1628;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-lg);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, .65);
+}
+.interact-modal-bar {
+  flex: 0 0 auto;
+  display: flex; align-items: center; gap: 10px;
+  padding: 10px 14px;
+  background: #131b31;
+  border-bottom: 1px solid var(--line-2);
+  color: var(--tx-1); font-size: 14px;
+}
+.interact-modal-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.interact-modal-actions a.btn { text-decoration: none; }
+.interact-frame { flex: 1 1 auto; width: 100%; border: 0; background: #0f1628; }
 
 .modal-mask {
   position: fixed; inset: 0; z-index: 50;

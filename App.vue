@@ -285,6 +285,7 @@ async function enterRoom() {
   })
   handle.scene.events.on('editor-error', (msg: string) => { editorMsg.value = msg })
   handle.scene.events.on('chat-focus', () => chatInputEl.value?.focus())
+  handle.scene.syncNearbyInteraction()
   window.addEventListener('keydown', onGlobalKeydown)
   inRoom.value = true
   if (VOICE_ENABLED) joinVoice()
@@ -378,7 +379,15 @@ async function toggleEdit() {
 
 function startPlacing(f: Furniture) {
   if (!scene.value) return
-  scene.value.setPlacing(placing.value === f.id ? null : f.id)
+  if (placing.value === f.id) {
+    scene.value.setPlacing(null)
+    return
+  }
+  const isArcade = f.name.includes('桌遊') || f.name.includes('遊戲機')
+  scene.value.setPlacing(
+    f.id,
+    isArcade ? { interact_label: '派對桌遊館', interact_url: '/boardgame?embed=1', interact_mode: 'modal' } : null,
+  )
 }
 
 function deleteSelected() {
@@ -621,15 +630,17 @@ async function removeFurniture(f: Furniture) {
             </p>
           </div>
 
-          <!-- 靠近互動家具時的提示按鈕 -->
+          <!-- 靠近互動家具時的提示按鈕（阻止事件穿透到畫布，手機點擊不誤走動） -->
           <button
             v-if="nearbyItem && !editMode && !activeModal"
             type="button"
             class="interact-prompt"
-            @click="openInteraction(nearbyItem)"
+            @pointerdown.stop
+            @touchstart.stop
+            @click.stop="openInteraction(nearbyItem)"
           >
             <span class="keycap">E</span>
-            <span>開啟「{{ interactTitle(nearbyItem) }}」</span>
+            <span>點此開啟「{{ interactTitle(nearbyItem) }}」</span>
           </button>
 
           <!-- 底部聊天列（畫布內）；.stop 防止 Enter 冒泡回 Phaser 又把焦點抓回來 -->
@@ -962,17 +973,18 @@ async function removeFurniture(f: Furniture) {
 .hint { font-size: 11px; color: var(--tx-3); margin: 0; }
 
 .interact-prompt {
-  position: absolute; z-index: 6;
-  left: 50%; bottom: 58px; transform: translateX(-50%);
+  position: absolute; z-index: 20;
+  left: 50%; bottom: 60px; transform: translateX(-50%);
   display: inline-flex; align-items: center; gap: 8px;
-  padding: 8px 14px;
-  background: rgba(15, 22, 40, .92);
-  border: 1px solid #ffcf5c;
+  padding: 10px 16px;
+  background: rgba(15, 22, 40, .95);
+  border: 2px solid #ffcf5c;
   border-radius: 999px;
   color: #ffcf5c;
-  font-size: 13px; font-weight: 600;
+  font-size: 13px; font-weight: 700;
   cursor: pointer;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
+  white-space: nowrap;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .55);
   transition: transform .15s, background .15s;
 }
 .interact-prompt:hover { transform: translateX(-50%) translateY(-2px); background: rgba(23, 32, 58, .96); }
@@ -1066,5 +1078,7 @@ async function removeFurniture(f: Furniture) {
 @media (max-width: 640px) {
   .hud-names { display: none; }
   .chat-log { max-width: 70%; bottom: 56px; }
+  .interact-mask { padding: 0; }
+  .interact-modal { width: 100vw; height: 100dvh; border-radius: 0; border: 0; }
 }
 </style>

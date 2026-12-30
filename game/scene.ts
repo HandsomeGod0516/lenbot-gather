@@ -234,13 +234,39 @@ export class GatherScene extends Phaser.Scene {
     const label = (rec.item.interact_label || '').trim() || fur?.name || '互動'
     const icon = url.startsWith('/boardgame') ? '🎮' : '🔗'
     rec.badge = this.add.text(0, 0, `${icon} ${label}`, {
-      fontSize: '10px',
+      fontSize: '11px',
       fontFamily: 'Inter, "Noto Sans TC", sans-serif',
       color: '#ffcf5c',
-      backgroundColor: 'rgba(10, 14, 24, 0.82)',
-      padding: { left: 5, right: 5, top: 2, bottom: 2 },
+      backgroundColor: 'rgba(10, 14, 24, 0.88)',
+      padding: { left: 6, right: 6, top: 3, bottom: 3 },
     }).setOrigin(0.5, 1).setDepth(50000)
     this.positionBadge(rec)
+    this.syncPlayInteractive(rec)
+  }
+
+  /** 非編輯模式下：有互動網址的家具與標籤可直接點擊／輕觸開啟（手機最直覺） */
+  private syncPlayInteractive(rec: ItemSprite) {
+    if (this.editMode) return
+    const hasInteract = !!(rec.item.interact_url || '').trim()
+    const bindTap = (obj: Phaser.GameObjects.GameObject) => {
+      obj.setInteractive({ useHandCursor: true })
+      obj.off('pointerdown')
+      obj.off('pointerup')
+      let downX = 0, downY = 0
+      obj.on('pointerdown', (p: Phaser.Input.Pointer) => { downX = p.x; downY = p.y })
+      obj.on('pointerup', (p: Phaser.Input.Pointer) => {
+        if (this.editMode || this.typing) return
+        if (Math.hypot(p.x - downX, p.y - downY) > 14) return
+        this.events.emit('trigger-interact', { ...rec.item })
+      })
+    }
+    if (hasInteract) {
+      bindTap(rec.img)
+      if (rec.badge) bindTap(rec.badge)
+    } else {
+      rec.img.disableInteractive()
+      rec.badge?.disableInteractive()
+    }
   }
 
   private createItemSprite(item: RoomItem): ItemSprite | null {
@@ -253,6 +279,7 @@ export class GatherScene extends Phaser.Scene {
     this.setItemDepth(rec)
     this.syncItemBadge(rec)
     if (this.editMode) this.makeItemInteractive(rec)
+    else this.syncPlayInteractive(rec)
     this.itemSprites.push(rec)
     return rec
   }
@@ -536,7 +563,13 @@ export class GatherScene extends Phaser.Scene {
     })
   }
 
-  /** 偵測自己是否緊鄰（或踩在）設定了互動網址的家具，通知 Vue 顯示「按 E 開啟」 */
+  /** 讓 Vue 掛上監聽後立刻同步一次目前附近的互動家具 */
+  syncNearbyInteraction() {
+    this.nearbyKey = ''
+    this.checkNearbyInteraction()
+  }
+
+  /** 偵測自己是否靠近（2 格內）或踩在設定了互動網址的家具，通知 Vue 顯示「開啟」按鈕 */
   private checkNearbyInteraction() {
     const pos = this.mePlayer?.wire
     let best: RoomItem | null = null
@@ -551,7 +584,7 @@ export class GatherScene extends Phaser.Scene {
         const dx = pos.x < x1 ? x1 - pos.x : pos.x > x2 ? pos.x - x2 : 0
         const dy = pos.y < y1 ? y1 - pos.y : pos.y > y2 ? pos.y - y2 : 0
         const chebyshev = Math.max(dx, dy)
-        if (chebyshev <= 1) {
+        if (chebyshev <= 2) {
           const score = dx + dy
           if (score < bestDist) {
             bestDist = score
@@ -660,9 +693,15 @@ export class GatherScene extends Phaser.Scene {
     this.setPlacing(null)
     this.clearSelection()
     for (const rec of this.itemSprites) {
-      if (on) this.makeItemInteractive(rec)
-      else { rec.img.disableInteractive(); rec.img.clearTint() }
+      if (on) {
+        rec.badge?.disableInteractive()
+        this.makeItemInteractive(rec)
+      } else {
+        rec.img.clearTint()
+        this.syncPlayInteractive(rec)
+      }
     }
+    this.nearbyKey = ''
     this.checkNearbyInteraction()
     this.emitEditor()
   }

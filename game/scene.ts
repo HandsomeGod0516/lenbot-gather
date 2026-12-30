@@ -67,6 +67,7 @@ export class GatherScene extends Phaser.Scene {
   private editMode = false
   private dirty = false
   private placingId: number | null = null
+  private placingInteract: { interact_label: string; interact_url: string; interact_mode: 'modal' | 'tab' } | null = null
   private ghost: Phaser.GameObjects.Image | null = null
   private selected: ItemSprite | null = null
   private nextTempId = -1
@@ -683,8 +684,12 @@ export class GatherScene extends Phaser.Scene {
     this.selected = null
   }
 
-  setPlacing(furnitureId: number | null) {
+  setPlacing(
+    furnitureId: number | null,
+    interact?: { interact_label: string; interact_url: string; interact_mode: 'modal' | 'tab' } | null,
+  ) {
     this.placingId = furnitureId
+    this.placingInteract = furnitureId !== null ? (interact ?? null) : null
     this.ghost?.destroy()
     this.ghost = null
     if (furnitureId !== null) {
@@ -740,7 +745,13 @@ export class GatherScene extends Phaser.Scene {
     if (!fur) return
     const tx = this.clamp(Math.floor(p.worldX / this.T), 0, this.room.width - fur.tile_w)
     const ty = this.clamp(Math.floor(p.worldY / this.T), 0, this.room.height - fur.tile_h)
-    const rec = this.createItemSprite({ id: this.nextTempId--, furniture_id: fur.id, x: tx, y: ty })
+    const rec = this.createItemSprite({
+      id: this.nextTempId--,
+      furniture_id: fur.id,
+      x: tx,
+      y: ty,
+      ...(this.placingInteract || {}),
+    })
     if (rec) {
       this.rebuildBlocked()
       this.markDirty()

@@ -51,6 +51,7 @@ const editorMsg = ref('')
 const newFur = ref({ name: '', tile_w: 1, tile_h: 1, is_solid: true, file: null as File | null })
 const furFileInput = ref<HTMLInputElement | null>(null)
 const uploadingFur = ref(false)
+const creatingArcade = ref(false)
 
 // 物件互動（走到遊戲機／傳送點按 E 或點擊開啟）
 const nearbyItem = ref<RoomItem | null>(null)
@@ -404,6 +405,86 @@ function clearSelectedInteraction() {
   applySelectedInteraction()
 }
 
+/** 繪製一台復古像素風「派對桌遊機台」PNG，讓 admin 免準備素材也能一鍵放進 Gather */
+async function makeArcadeImageFile(): Promise<File> {
+  const c = document.createElement('canvas')
+  c.width = 64
+  c.height = 128
+  const ctx = c.getContext('2d')!
+  // 機台本體外框
+  ctx.fillStyle = '#1b2442'
+  ctx.fillRect(6, 6, 52, 116)
+  ctx.strokeStyle = '#ffcf5c'
+  ctx.lineWidth = 3
+  ctx.strokeRect(7.5, 7.5, 49, 113)
+  // 頂部燈箱
+  ctx.fillStyle = '#ffcf5c'
+  ctx.fillRect(12, 12, 40, 14)
+  ctx.fillStyle = '#1b1a12'
+  ctx.font = 'bold 10px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.fillText('GAME', 32, 23)
+  // 螢幕區
+  ctx.fillStyle = '#0c1226'
+  ctx.fillRect(12, 32, 40, 34)
+  ctx.fillStyle = '#36d399'
+  ctx.fillRect(16, 38, 12, 12)
+  ctx.fillStyle = '#ff8573'
+  ctx.fillRect(34, 42, 12, 12)
+  ctx.fillStyle = '#ffcf5c'
+  ctx.fillRect(24, 54, 16, 6)
+  // 控制檯（搖桿 + 按鈕）
+  ctx.fillStyle = '#2c3960'
+  ctx.fillRect(10, 72, 44, 16)
+  ctx.fillStyle = '#ff5b5b'
+  ctx.beginPath(); ctx.arc(22, 80, 5, 0, Math.PI * 2); ctx.fill()
+  ctx.fillStyle = '#ffcf5c'
+  ctx.beginPath(); ctx.arc(38, 78, 3.5, 0, Math.PI * 2); ctx.fill()
+  ctx.fillStyle = '#36d399'
+  ctx.beginPath(); ctx.arc(46, 82, 3.5, 0, Math.PI * 2); ctx.fill()
+  // 投幣口
+  ctx.fillStyle = '#0f1628'
+  ctx.fillRect(24, 96, 16, 14)
+  ctx.fillStyle = '#ffcf5c'
+  ctx.fillRect(30, 100, 4, 6)
+
+  const blob = await new Promise<Blob>((resolve, reject) =>
+    c.toBlob(b => (b ? resolve(b) : reject(new Error('無法產生機台圖片'))), 'image/png'),
+  )
+  return new File([blob], 'arcade-boardgame.png', { type: 'image/png' })
+}
+
+async function placeBoardgameArcade() {
+  if (!scene.value || creatingArcade.value) return
+  creatingArcade.value = true
+  editorMsg.value = ''
+  try {
+    let arcade = room.value?.furniture.find(f => f.name === '派對桌遊機台' || f.name.includes('遊戲機'))
+    if (!arcade) {
+      const file = await makeArcadeImageFile()
+      const fd = new FormData()
+      fd.append('name', '派對桌遊機台')
+      fd.append('tile_w', '1')
+      fd.append('tile_h', '2')
+      fd.append('is_solid', '1')
+      fd.append('image', file)
+      const res = await api<{ furniture: Furniture }>('/api/gather/furniture', { method: 'POST', body: fd })
+      arcade = res.furniture
+      await reloadRoom(true)
+    }
+    scene.value.setPlacing(arcade.id, {
+      interact_label: '派對桌遊館',
+      interact_url: '/boardgame?embed=1',
+      interact_mode: 'modal',
+    })
+    editorMsg.value = '已選取「派對桌遊機台」✓ 請點擊地圖空位放置，放完按「儲存佈置」'
+  } catch (e) {
+    editorMsg.value = `建立機台失敗：${e instanceof Error ? e.message : e}`
+  } finally {
+    creatingArcade.value = false
+  }
+}
+
 async function saveLayout() {
   if (!scene.value) return
   savingLayout.value = true
@@ -566,6 +647,19 @@ async function removeFurniture(f: Furniture) {
           </div>
 
           <aside v-if="editMode" class="editor">
+          <div class="arcade-quick">
+            <h3>🎮 加入小遊戲機台</h3>
+            <button
+              type="button"
+              class="btn primary"
+              :disabled="creatingArcade"
+              @click="placeBoardgameArcade"
+            >
+              {{ creatingArcade ? '建立機台中…' : '🕹️ 一鍵放置「派對桌遊機台」' }}
+            </button>
+            <p class="hint">按一下再點地圖空位就能放上遊戲機（自動綁定派對桌遊館），放完按「儲存佈置」即可。點選地圖上任何家具也能綁定自訂頁面。</p>
+          </div>
+
           <h3>家具庫</h3>
           <div class="fur-grid">
             <div
@@ -897,6 +991,14 @@ async function removeFurniture(f: Furniture) {
   padding: 10px;
   display: flex; flex-direction: column; gap: 7px;
 }
+.arcade-quick {
+  border: 1px solid rgba(0, 209, 138, .4);
+  background: rgba(0, 209, 138, .08);
+  border-radius: var(--r-sm);
+  padding: 10px;
+  display: flex; flex-direction: column; gap: 7px;
+}
+.arcade-quick .btn { width: 100%; font-weight: 600; }
 .interact-box input[type="text"] {
   background: var(--bg-input);
   border: 1px solid var(--line-2); border-radius: var(--r-sm);
